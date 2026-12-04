@@ -3,7 +3,7 @@ name = "xmip-core-contract-protobuf"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-contract-protobuf"
+repository = "https://github.com/xmip-io/xmip-core-contract-protobuf"
 description = "Protocol Buffers content contract: sound wire format always, walked as a bound message type of a .proto file when a Location names one. A xmip-core-contract technology."
 publish.workspace = true
 
