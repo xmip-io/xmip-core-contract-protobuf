@@ -109,20 +109,33 @@ fn fields_of<'a>(
                 at.dotted()
             )));
         }
-        let value = &bytes[reader
+        let span = reader
             .value(tag)
-            .map_err(|stop| placed(stopped(stop), " at ", &at))?];
+            .map_err(|stop| placed(stopped(stop), " at ", &at))?;
+        let value = bytes.get(span).ok_or_else(|| {
+            placed(
+                ContractError::new("a value outside the message"),
+                " at ",
+                &at,
+            )
+        })?;
         if packed_scalar {
             packed(value, expected).map_err(|error| placed(error, " in packed ", &at))?;
             continue;
         }
-        check(value, kind, file, &at, depth + 1)?;
+        // At most one past the cap `within` has just held `depth` to.
+        check(value, kind, file, &at, depth.saturating_add(1))?;
     }
     Ok(())
 }
 
 /// Hold one field's value to what the schema declares it to be, `depth`
 /// messages down.
+#[expect(
+    clippy::map_err_ignore,
+    reason = "the refusal places the string at its field; where inside it the bytes went wrong \
+              is left out"
+)]
 fn check(
     value: &[u8],
     kind: &Kind,
@@ -132,7 +145,7 @@ fn check(
 ) -> Result<(), ContractError> {
     match kind {
         Kind::Varint | Kind::Fixed64 | Kind::Fixed32 | Kind::Bytes | Kind::Opaque => Ok(()),
-        Kind::Text => std::str::from_utf8(value).map(|_| ()).map_err(|_| {
+        Kind::Text => str::from_utf8(value).map(|_| ()).map_err(|_| {
             ContractError::new(format!("a string that is not UTF-8 at {}", at.dotted()))
         }),
         Kind::Message(name) => match file.messages.get(name) {
@@ -197,7 +210,7 @@ mod tests {
     use codec::varint;
     use message::protobuf::{encode_delimited, encode_tag};
 
-    pub fn order(id: u64, customer: &str, qty: u64) -> Vec<u8> {
+    fn order(id: u64, customer: &str, qty: u64) -> Vec<u8> {
         let mut line = encode_delimited(1, b"X001");
         line.extend(encode_tag(2, WireType::Varint));
         line.extend(varint::encode(qty));

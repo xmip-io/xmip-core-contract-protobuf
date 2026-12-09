@@ -1,4 +1,10 @@
 #![forbid(unsafe_code)]
+// A Party's Stream is read here, so no count or index taken from it wraps or
+// panics; the tests' own made-up input is left to them.
+#![cfg_attr(
+    not(test),
+    warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)
+)]
 
 //! The Protocol Buffers content contract — a technology of
 //! `xmip-core-contract`.
@@ -145,9 +151,9 @@ impl Contract for Protobuf {
             Err(error) => {
                 // A bound walk says where it stopped last: ` at <path>`.
                 let mut message = error.message;
-                let path = match message.rfind(" at ") {
-                    Some(cut) if self.bound.is_some() => {
-                        let path = message[cut + " at ".len()..].to_string();
+                let path = match message.rsplit_once(" at ") {
+                    Some((before, path)) if self.bound.is_some() => {
+                        let (cut, path) = (before.len(), path.to_string());
                         message.truncate(cut);
                         Some(path)
                     }

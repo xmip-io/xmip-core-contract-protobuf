@@ -110,7 +110,8 @@ impl File {
         // into one buffer and looked up before the next is.
         let mut candidate = String::new();
         for depth in (0..=scope.len()).rev() {
-            full_name_into(&mut candidate, &self.package, &scope[..depth], written);
+            let enclosing = scope.get(..depth).unwrap_or_default();
+            full_name_into(&mut candidate, &self.package, enclosing, written);
             if let Some(kind) = self.kind_named(&candidate) {
                 return kind;
             }
@@ -165,8 +166,13 @@ impl<'a> Parser<'a> {
             .get(self.at)
             .copied()
             .ok_or_else(|| ContractError::new("the file ends inside a definition"))?;
-        self.at += 1;
+        self.skip(1);
         Ok(token)
+    }
+
+    /// Past the next `count` tokens.
+    const fn skip(&mut self, count: usize) {
+        self.at = self.at.saturating_add(count);
     }
 
     fn expect(&mut self, token: &str) -> Result<(), ContractError> {
@@ -203,11 +209,11 @@ impl<'a> Parser<'a> {
                     .enums
                     .push(full_name(&self.file.package, scope, name));
                 self.expect("{")?;
-                let mut depth = 1;
+                let mut depth = 1usize;
                 while depth > 0 {
                     match self.take()? {
-                        "{" => depth += 1,
-                        "}" => depth -= 1,
+                        "{" => depth = depth.saturating_add(1),
+                        "}" => depth = depth.saturating_sub(1),
                         _ => {}
                     }
                 }
@@ -230,24 +236,24 @@ impl<'a> Parser<'a> {
         loop {
             match self.peek() {
                 "}" => {
-                    self.at += 1;
+                    self.skip(1);
                     return Ok(());
                 }
                 "message" | "enum" | "option" | "reserved" | "extensions" => {
                     self.statement(&inner)?;
                 }
                 "oneof" => {
-                    self.at += 2; // oneof and its name
+                    self.skip(2); // oneof and its name
                     self.expect("{")?;
                     while self.peek() != "}" {
                         if self.peek() == "option" {
-                            self.at += 1;
+                            self.skip(1);
                             self.skip_statement()?;
                         } else {
                             self.field(&full, &inner, false)?;
                         }
                     }
-                    self.at += 1;
+                    self.skip(1);
                 }
                 "" => {
                     return Err(ContractError::new(format!("message {full} never closes")));
@@ -289,6 +295,10 @@ impl<'a> Parser<'a> {
         };
         let name = self.take()?;
         self.expect("=")?;
+        #[expect(
+            clippy::map_err_ignore,
+            reason = "empty, not digits or too large, the refusal is the same: no field number"
+        )]
         let number: u32 = self
             .take()?
             .parse()
@@ -386,7 +396,7 @@ fn tokenize(text: &str) -> Result<Vec<&str>, ContractError> {
 pub(crate) mod tests {
     use super::*;
 
-    pub const ORDER: &str = r#"
+    pub(crate) const ORDER: &str = r#"
         syntax = "proto3";
         package shop.v1;
         import "google/protobuf/timestamp.proto";
