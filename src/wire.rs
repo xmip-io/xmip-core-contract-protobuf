@@ -13,18 +13,23 @@
 //! problem 25, row c).
 
 use crate::proto::{File, Kind, Message};
+use contract::ContractError;
 use contract::place::Place;
 use message::Stop;
-use message::protobuf::{Reader, WireType, fields};
+use message::protobuf::{Reader, WireType};
 use message::scan::varint;
 
 /// Walk `bytes` as fields with no schema: every tag sound, every value as
-/// long as its wire type says.
+/// long as its wire type says. Nothing is kept of the fields walked.
 ///
 /// # Errors
 /// The first departure, with the byte it was found at.
-pub fn walk_bare(bytes: &[u8]) -> Result<(), String> {
-    fields(bytes, 0..bytes.len()).map(|_| ()).map_err(placed)
+pub fn walk_bare(bytes: &[u8]) -> Result<(), ContractError> {
+    let mut reader = Reader::new(bytes, 0..bytes.len());
+    while let Some(tag) = reader.tag().map_err(stopped)? {
+        reader.value(tag).map_err(stopped)?;
+    }
+    Ok(())
 }
 
 /// Walk `bytes` as a `message` of `file` at `place`, saying where it stops
@@ -32,7 +37,12 @@ pub fn walk_bare(bytes: &[u8]) -> Result<(), String> {
 ///
 /// # Errors
 /// The first departure, with the path to it.
-pub fn walk(bytes: &[u8], message: &Message, file: &File, place: &Place<'_>) -> Result<(), String> {
+pub fn walk(
+    bytes: &[u8],
+    message: &Message,
+    file: &File,
+    place: &Place<'_>,
+) -> Result<(), ContractError> {
     walk_at(bytes, message, file, place, 0)
 }
 
@@ -45,7 +55,7 @@ fn walk_at(
     file: &File,
     place: &Place<'_>,
     depth: usize,
-) -> Result<(), String> {
+) -> Result<(), ContractError> {
     fields_of(bytes, file, place, depth, |number| {
         message
             .fields
@@ -66,20 +76,22 @@ fn fields_of<'a>(
     place: &Place<'_>,
     depth: usize,
     declared: impl Fn(u32) -> Option<Declared<'a>>,
-) -> Result<(), String> {
+) -> Result<(), ContractError> {
     codec::depth::within(depth, "a Protocol Buffers message")
-        .map_err(|deep| format!("{} at {}", deep.message, place.dotted()))?;
+        .map_err(|deep| placed(ContractError::new(deep.message), " at ", place))?;
     let mut reader = Reader::new(bytes, 0..bytes.len());
-    let stopped = |stop| format!("{} at {}", placed(stop), place.dotted());
-    while let Some(tag) = reader.tag().map_err(stopped)? {
+    while let Some(tag) = reader
+        .tag()
+        .map_err(|stop| placed(stopped(stop), " at ", place))?
+    {
         let Some((name, kind, repeated)) = declared(tag.number) else {
             reader.value(tag).map_err(|stop| {
                 let number = tag.number;
-                format!(
+                ContractError::new(format!(
                     "{} in unknown field {number} at {}",
-                    placed(stop),
+                    stopped(stop),
                     place.dotted()
-                )
+                ))
             })?;
             continue;
         };
@@ -90,18 +102,18 @@ fn fields_of<'a>(
         // length runs past the end, and the departure is the field, not the
         // end of the message.
         if tag.wire != expected && !packed_scalar {
-            return Err(format!(
+            return Err(ContractError::new(format!(
                 "wire type {} where {name} is {} at {}",
                 tag.wire.number(),
                 expected.number(),
                 at.dotted()
-            ));
+            )));
         }
         let value = &bytes[reader
             .value(tag)
-            .map_err(|stop| format!("{} at {}", placed(stop), at.dotted()))?];
+            .map_err(|stop| placed(stopped(stop), " at ", &at))?];
         if packed_scalar {
-            packed(value, expected).map_err(|m| format!("{m} in packed {}", at.dotted()))?;
+            packed(value, expected).map_err(|error| placed(error, " in packed ", &at))?;
             continue;
         }
         check(value, kind, file, &at, depth + 1)?;
@@ -117,15 +129,15 @@ fn check(
     file: &File,
     at: &Place<'_>,
     depth: usize,
-) -> Result<(), String> {
+) -> Result<(), ContractError> {
     match kind {
         Kind::Varint | Kind::Fixed64 | Kind::Fixed32 | Kind::Bytes | Kind::Opaque => Ok(()),
-        Kind::Text => std::str::from_utf8(value)
-            .map(|_| ())
-            .map_err(|_| format!("a string that is not UTF-8 at {}", at.dotted())),
+        Kind::Text => std::str::from_utf8(value).map(|_| ()).map_err(|_| {
+            ContractError::new(format!("a string that is not UTF-8 at {}", at.dotted()))
+        }),
         Kind::Message(name) => match file.messages.get(name) {
             Some(inner) => walk_at(value, inner, file, at, depth),
-            None => walk_bare(value).map_err(|m| format!("{m} at {}", at.dotted())),
+            None => walk_bare(value).map_err(|error| placed(error, " at ", at)),
         },
         Kind::Map(key, entry) => fields_of(value, file, at, depth, |number| match number {
             1 => Some(("key", &**key, false)),
@@ -147,28 +159,35 @@ const fn expected(kind: &Kind) -> WireType {
 
 /// A packed repeated scalar: values of `wire` back to back, the last ending
 /// exactly where `value` does.
-fn packed(value: &[u8], wire: WireType) -> Result<(), String> {
+fn packed(value: &[u8], wire: WireType) -> Result<(), ContractError> {
     let width = match wire {
         WireType::I64 => 8,
         WireType::I32 => 4,
         _ => {
             let mut at = 0;
             while at < value.len() {
-                at = varint(value, at).map_err(placed)?.1;
+                at = varint(value, at).map_err(stopped)?.1;
             }
             return Ok(());
         }
     };
-    if value.len().is_multiple_of(width) {
-        Ok(())
-    } else {
-        Err(format!("{} bytes of {width}-byte values", value.len()))
-    }
+    value
+        .len()
+        .is_multiple_of(width)
+        .ok_or_else(|| ContractError::new(format!("{} bytes of {width}-byte values", value.len())))
 }
 
 /// A stop in the walk, with the byte it was found at.
-fn placed((reason, at): Stop) -> String {
-    format!("{reason} (byte {at})")
+fn stopped((reason, at): Stop) -> ContractError {
+    ContractError::new(format!("{reason} (byte {at})"))
+}
+
+/// `error` said where it was met: `how` (` at `, ` in packed `) and the
+/// place after its message.
+fn placed(mut error: ContractError, how: &str, place: &Place<'_>) -> ContractError {
+    error.message.push_str(how);
+    error.message.push_str(&place.dotted());
+    error
 }
 
 #[cfg(test)]
@@ -203,24 +222,33 @@ mod tests {
 
     #[test]
     fn a_message_walks_by_its_schema_and_departures_are_placed() {
-        let file = File::parse(ORDER).expect("schema");
-        let message = file.message("shop.v1.Order").expect("Order");
+        let file = File::parse(ORDER).expect("the order schema should parse");
+        let message = file
+            .message("shop.v1.Order")
+            .expect("the schema should define Order");
         let bytes = order(4711, "party-x", 2);
-        walk(&bytes, message, &file, &Place::Root.field("order")).expect("sound");
-        walk_bare(&bytes).expect("bare");
+        walk(&bytes, message, &file, &Place::Root.field("order"))
+            .expect("the order should be sound");
+        walk_bare(&bytes).expect("the order should be sound wire format");
 
         let mut wrong_wire = bytes.clone();
         wrong_wire[0] = encode_tag(1, WireType::Len)[0];
-        let error =
-            walk(&wrong_wire, message, &file, &Place::Root.field("order")).expect_err("wire");
-        assert!(error.contains("where id is 0 at order.id"), "{error}");
+        let error = walk(&wrong_wire, message, &file, &Place::Root.field("order"))
+            .expect_err("a wire type that is not the schema's should be refused");
+        assert!(
+            error.message.contains("where id is 0 at order.id"),
+            "{error}"
+        );
 
         let mut bad_utf8 = bytes.clone();
         let at = 1 + varint::encode(4711).len() + 2;
         bad_utf8[at] = 0xff;
-        let error =
-            walk(&bad_utf8, message, &file, &Place::Root.field("order")).expect_err("utf-8");
-        assert_eq!(error, "a string that is not UTF-8 at order.customer");
+        let error = walk(&bad_utf8, message, &file, &Place::Root.field("order"))
+            .expect_err("a string that is not UTF-8 should be refused");
+        assert_eq!(
+            error.message,
+            "a string that is not UTF-8 at order.customer"
+        );
 
         let mut short = bytes.clone();
         short.truncate(bytes.len() - 2);
@@ -232,34 +260,40 @@ mod tests {
         packed.extend(encode_tag(3, WireType::Varint));
         packed.push(7);
         let error = walk(&packed, message, &file, &Place::Root.field("order"))
-            .expect_err("lines are messages");
-        assert!(error.contains("order.lines"), "{error}");
+            .expect_err("a varint where lines are messages should be refused");
+        assert!(error.message.contains("order.lines"), "{error}");
     }
 
     #[test]
     fn a_message_nested_past_the_cap_is_refused_before_the_stack_is() {
-        let file = File::parse("message N { N next = 1; }").expect("n");
-        let message = file.message("N").expect("N");
+        let file = File::parse("message N { N next = 1; }").expect("N should parse");
+        let message = file.message("N").expect("the file should define N");
         let mut hostile = Vec::new();
         for _ in 0..1_000 {
             hostile = encode_delimited(1, &hostile);
         }
-        let error = walk(&hostile, message, &file, &Place::Root).expect_err("deep");
-        assert!(error.contains("nests past the 64 levels"), "{error}");
+        let error = walk(&hostile, message, &file, &Place::Root)
+            .expect_err("a message past the depth cap should be refused");
+        assert!(
+            error.message.contains("nests past the 64 levels"),
+            "{error}"
+        );
         let mut honest = Vec::new();
         for _ in 0..10 {
             honest = encode_delimited(1, &honest);
         }
-        walk(&honest, message, &file, &Place::Root).expect("ten deep");
+        walk(&honest, message, &file, &Place::Root).expect("a message ten deep should be walked");
     }
 
     #[test]
     fn packed_scalars_groups_and_zero_fields_are_judged() {
-        let file = File::parse("message P { repeated int32 v = 1; string s = 2; }").expect("p");
-        let message = file.message("P").expect("P");
+        let file = File::parse("message P { repeated int32 v = 1; string s = 2; }")
+            .expect("P should parse");
+        let message = file.message("P").expect("the file should define P");
         let mut packed = encode_delimited(1, &[1, 2, 0x80, 0x01]);
         packed.extend(encode_delimited(2, b"ok"));
-        walk(&packed, message, &file, &Place::Root.field("p")).expect("packed");
+        walk(&packed, message, &file, &Place::Root.field("p"))
+            .expect("packed varints should be walked");
         let cut = encode_delimited(1, &[0x80]);
         assert!(
             walk(&cut, message, &file, &Place::Root.field("p")).is_err(),
@@ -287,19 +321,22 @@ mod tests {
         group.extend(encode_tag(1, WireType::Varint));
         group.push(1);
         group.extend(varint::encode((7 << 3) | 4)); // the group's end tag
-        walk_bare(&group).expect("a closed group is sound wire format");
+        walk_bare(&group).expect("a closed group should be sound wire format");
 
-        let file = File::parse("message P { string s = 2; }").expect("p");
-        let message = file.message("P").expect("P");
+        let file = File::parse("message P { string s = 2; }").expect("P should parse");
+        let message = file.message("P").expect("the file should define P");
         let mut with_unknown_group = group.clone();
         with_unknown_group.extend(encode_delimited(2, b"ok"));
         walk(&with_unknown_group, message, &file, &Place::Root.field("p"))
-            .expect("an unknown group is skipped");
+            .expect("an unknown group should be skipped");
 
         let past_the_range = varint::encode(1 << 32);
-        let error = walk_bare(&past_the_range).expect_err("field 2^29");
+        let error =
+            walk_bare(&past_the_range).expect_err("a field number past 2^29 - 1 should be refused");
         assert!(
-            error.starts_with("a field number outside the format's range"),
+            error
+                .message
+                .starts_with("a field number outside the format's range"),
             "{error}"
         );
     }

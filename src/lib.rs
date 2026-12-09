@@ -47,6 +47,7 @@ use xcore::settings::Settings;
 
 /// The protobuf contract, bare or bound to a message type.
 #[cfg(feature = "default")]
+#[derive(Debug)]
 pub struct Protobuf {
     descriptor: ContractDescriptor,
     bound: Option<(File, String)>,
@@ -58,29 +59,30 @@ impl Protobuf {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            descriptor: descriptor("protobuf"),
+            descriptor: descriptor("protobuf".to_string()),
             bound: None,
         }
     }
 
-    /// Every Stream a `message` of `file`.
+    /// Every Stream a `message` of `file`: `message` as its full name, or
+    /// as named inside the file's package.
     ///
     /// # Errors
     /// A message `file` does not define.
     pub fn of(file: File, message: &str) -> Result<Self, ContractError> {
-        let full_name = file
-            .message(message)
-            .map(|_| message.to_string())
-            .filter(|_| file.messages.contains_key(message))
-            .or_else(|| {
-                let qualified = format!("{}.{message}", file.package);
-                file.messages.contains_key(&qualified).then_some(qualified)
-            })
-            .ok_or_else(|| ContractError {
-                message: format!("the file does not define message {message}"),
-            })?;
+        let full_name = if file.messages.contains_key(message) {
+            message.to_string()
+        } else {
+            let qualified = format!("{}.{message}", file.package);
+            if !file.messages.contains_key(&qualified) {
+                return Err(ContractError::new(format!(
+                    "the file does not define message {message}"
+                )));
+            }
+            qualified
+        };
         Ok(Self {
-            descriptor: descriptor(&format!("protobuf:{full_name}")),
+            descriptor: descriptor(format!("protobuf:{full_name}")),
             bound: Some((file, full_name)),
         })
     }
@@ -100,9 +102,9 @@ impl Default for Protobuf {
 }
 
 #[cfg(feature = "default")]
-fn descriptor(id: &str) -> ContractDescriptor {
+fn descriptor(id: String) -> ContractDescriptor {
     ContractDescriptor {
-        id: ContractId(id.to_string()),
+        id: ContractId(id),
         version: "1".to_string(),
         representation: "application/protobuf".to_string(),
     }
@@ -116,12 +118,14 @@ impl Contract for Protobuf {
 
     /// Wire format has no magic; the media type is the only mark it carries.
     fn identify(&self, stream: &Stream) -> Result<bool, ContractError> {
-        Ok(stream.media_type().is_some_and(|m| {
-            let base = m.split(';').next().unwrap_or("").trim();
-            base.eq_ignore_ascii_case("application/protobuf")
-                || base.eq_ignore_ascii_case("application/x-protobuf")
-                || base.eq_ignore_ascii_case("application/vnd.google.protobuf")
-        }))
+        Ok(stream
+            .media_type()
+            .map(contract::media::essence)
+            .is_some_and(|essence| {
+                essence.eq_ignore_ascii_case("application/protobuf")
+                    || essence.eq_ignore_ascii_case("application/x-protobuf")
+                    || essence.eq_ignore_ascii_case("application/vnd.google.protobuf")
+            }))
     }
 
     fn validate(&self, stream: &Stream) -> Result<ValidationResult, ContractError> {
@@ -130,20 +134,26 @@ impl Contract for Protobuf {
                 Some(message) => {
                     wire::walk(stream.load()?, message, file, &Place::Root.field(name))
                 }
-                None => Err(format!("the schema lost message {name}")),
+                None => Err(ContractError::new(format!(
+                    "the schema lost message {name}"
+                ))),
             },
             None => wire::walk_bare(stream.load()?),
         };
         Ok(match outcome {
             Ok(()) => ValidationResult::of(Vec::new()),
-            Err(message) => {
-                let (message, path) = match message.rsplit_once(" at ") {
-                    Some((message, path)) if self.bound.is_some() => {
-                        (message.to_string(), Some(path.to_string()))
+            Err(error) => {
+                // A bound walk says where it stopped last: ` at <path>`.
+                let mut message = error.message;
+                let path = match message.rfind(" at ") {
+                    Some(cut) if self.bound.is_some() => {
+                        let path = message[cut + " at ".len()..].to_string();
+                        message.truncate(cut);
+                        Some(path)
                     }
-                    _ => (message, None),
+                    _ => None,
                 };
-                ValidationResult::of(vec![ValidationIssue::new("malformed", &message, path)])
+                ValidationResult::of(vec![ValidationIssue::new("malformed", message, path)])
             }
         })
     }
@@ -152,6 +162,7 @@ impl Contract for Protobuf {
 /// Loads the contract a Location names: an empty reference is the bare
 /// contract, anything else `path/to/file.proto#package.Message`.
 #[cfg(feature = "default")]
+#[derive(Debug)]
 pub struct ProtobufFactory;
 
 #[cfg(feature = "default")]
@@ -170,16 +181,14 @@ impl ContractFactory for ProtobufFactory {
             return Ok(Box::new(Protobuf::new()));
         }
         let Some((path, message)) = reference.split_once('#') else {
-            return Err(ContractError {
-                message: format!("{reference:?} is not file.proto#package.Message"),
-            });
+            return Err(ContractError::new(format!(
+                "{reference:?} is not file.proto#package.Message"
+            )));
         };
-        let text = std::fs::read_to_string(path).map_err(|error| ContractError {
-            message: format!("cannot read {path}: {error}"),
-        })?;
-        let file = File::parse(&text).map_err(|message| ContractError {
-            message: format!("{path} is not a proto file: {message}"),
-        })?;
+        let text = std::fs::read_to_string(path)
+            .map_err(|error| ContractError::new(format!("cannot read {path}: {error}")))?;
+        let file = File::parse(&text)
+            .map_err(|error| ContractError::new(format!("{path} is not a proto file: {error}")))?;
         Ok(Box::new(Protobuf::of(file, message)?))
     }
 }
@@ -207,44 +216,39 @@ mod tests {
         Stream::new(StreamId::new(1), bytes, media_type.map(str::to_string))
     }
 
+    const SCHEMA: &str = "the order schema should parse";
+    const JUDGED: &str = "the bytes should be judged";
+
     #[test]
     fn sound_wire_format_holds_bare_and_bound() {
         let bare = Protobuf::new();
         assert!(
             bare.identify(&stream(vec![], Some("application/x-protobuf")))
-                .expect("identify")
-        );
-        assert!(!bare.identify(&stream(order(), None)).expect("identify"));
-        assert!(
-            bare.validate(&stream(order(), None))
-                .expect("validate")
-                .valid
+                .expect("a typed Stream should be looked at")
         );
         assert!(
-            bare.validate(&stream(vec![], None))
-                .expect("validate")
-                .valid
+            !bare
+                .identify(&stream(order(), None))
+                .expect("bytes should be looked at")
         );
-        let file = File::parse(ORDER).expect("schema");
-        let bound = Protobuf::of(file, "Order").expect("bound");
+        assert!(bare.validate(&stream(order(), None)).expect(JUDGED).valid);
+        assert!(bare.validate(&stream(vec![], None)).expect(JUDGED).valid);
+        let file = File::parse(ORDER).expect(SCHEMA);
+        let bound = Protobuf::of(file, "Order").expect("Order should be bound by its short name");
         assert!(bound.is_bound());
         assert_eq!(bound.descriptor().id.0, "protobuf:shop.v1.Order");
-        assert!(
-            bound
-                .validate(&stream(order(), None))
-                .expect("validate")
-                .valid
-        );
-        assert!(Protobuf::of(File::parse(ORDER).expect("schema"), "Nope").is_err());
+        assert!(bound.validate(&stream(order(), None)).expect(JUDGED).valid);
+        assert!(Protobuf::of(File::parse(ORDER).expect(SCHEMA), "Nope").is_err());
     }
 
     #[test]
     fn a_departure_is_named_with_its_path() {
-        let file = File::parse(ORDER).expect("schema");
-        let bound = Protobuf::of(file, "shop.v1.Order").expect("bound");
+        let file = File::parse(ORDER).expect(SCHEMA);
+        let bound =
+            Protobuf::of(file, "shop.v1.Order").expect("Order should be bound by its full name");
         let mut bad = order();
         bad[0] = encode_tag(2, WireType::Varint)[0]; // customer as a varint
-        let result = bound.validate(&stream(bad, None)).expect("validate");
+        let result = bound.validate(&stream(bad, None)).expect(JUDGED);
         assert!(!result.valid);
         assert_eq!(result.issues[0].code, "malformed");
         assert_eq!(
@@ -253,7 +257,7 @@ mod tests {
         );
         let result = Protobuf::new()
             .validate(&stream(vec![0x80], None))
-            .expect("validate");
+            .expect(JUDGED);
         assert!(!result.valid);
         assert!(result.issues[0].path.is_none());
     }
@@ -262,28 +266,27 @@ mod tests {
     fn the_factory_reads_a_file_and_names_a_message() {
         let dir = file::temporary::Folder::new("protobuf");
         let path = dir.join("orders.proto");
-        std::fs::write(&path, ORDER).expect("write");
-        let reference = format!("{}#shop.v1.Order", path.to_str().expect("path"));
-        let loaded = ProtobufFactory.load(&reference).expect("load");
-        assert_eq!(loaded.descriptor().id.0, "protobuf:shop.v1.Order");
-        assert!(
-            loaded
-                .validate(&stream(order(), None))
-                .expect("validate")
-                .valid
+        std::fs::write(&path, ORDER).expect("the schema file should be written");
+        let reference = format!(
+            "{}#shop.v1.Order",
+            path.to_str().expect("the temporary path should be UTF-8")
         );
+        let loaded = ProtobufFactory
+            .load(&reference)
+            .expect("a schema file and a message should load");
+        assert_eq!(loaded.descriptor().id.0, "protobuf:shop.v1.Order");
+        assert!(loaded.validate(&stream(order(), None)).expect(JUDGED).valid);
         assert!(ProtobufFactory.load("orders.proto").is_err(), "no #");
         assert!(ProtobufFactory.load("/no/such.proto#A").is_err());
         assert!(
             !ProtobufFactory
                 .load(" ")
-                .expect("bare")
+                .expect("a blank reference should load the bare contract")
                 .descriptor()
                 .id
                 .0
                 .contains(':')
         );
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -298,7 +301,7 @@ mod tests {
                 &[given("reference", "/no/such/orders.proto#shop.Order")],
             )
             .err()
-            .expect("an unread file is refused");
+            .expect("an unread file should be refused");
         assert!(
             unread.message.contains("/no/such/orders.proto"),
             "{}",
@@ -307,7 +310,7 @@ mod tests {
         let refused = ProtobufFactory
             .open(Applies::Send, &[given("unheard_of", "x")])
             .err()
-            .expect("an unknown setting is refused");
+            .expect("an unknown setting should be refused");
         assert!(
             refused.message.contains("unheard_of"),
             "{}",

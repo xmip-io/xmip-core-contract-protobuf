@@ -8,6 +8,7 @@
 //! next layer, not the parser's.
 
 use codec::char_reader::CharReader;
+use contract::ContractError;
 use std::collections::HashMap;
 
 /// What a field's bytes are.
@@ -60,7 +61,7 @@ impl File {
     /// # Errors
     /// Not a proto file: a statement the language does not have, a field
     /// without a number, a brace that does not close.
-    pub fn parse(text: &str) -> Result<Self, String> {
+    pub fn parse(text: &str) -> Result<Self, ContractError> {
         let tokens = tokenize(text)?;
         let mut parser = Parser {
             tokens,
@@ -74,9 +75,8 @@ impl File {
         let mut file = parser.file;
         // Type names were kept as written; resolve them now that every
         // message and enum is known.
-        let pending = std::mem::take(&mut parser.pending);
-        for (message, number, scope, written) in pending {
-            let kind = file.resolve(&scope, &written);
+        for (message, number, scope, written) in parser.pending {
+            let kind = file.resolve(&scope, written);
             if let Some(field) = file
                 .messages
                 .get_mut(&message)
@@ -101,31 +101,32 @@ impl File {
 
     /// `written` as seen from inside `scope` (the enclosing message names):
     /// a scalar, a known message or enum in the nearest scope, else opaque.
-    fn resolve(&self, scope: &[String], written: &str) -> Kind {
+    fn resolve(&self, scope: &[&str], written: &str) -> Kind {
         if let Some(scalar) = scalar(written) {
             return scalar;
         }
         let written = written.trim_start_matches('.');
-        let mut candidates = Vec::new();
+        // Nearest scope first, the bare name last: each candidate is written
+        // into one buffer and looked up before the next is.
+        let mut candidate = String::new();
         for depth in (0..=scope.len()).rev() {
-            let mut prefix: Vec<&str> = Vec::new();
-            if !self.package.is_empty() {
-                prefix.push(&self.package);
-            }
-            prefix.extend(scope[..depth].iter().map(String::as_str));
-            prefix.push(written);
-            candidates.push(prefix.join("."));
-        }
-        candidates.push(written.to_string());
-        for candidate in candidates {
-            if self.messages.contains_key(&candidate) {
-                return Kind::Message(candidate);
-            }
-            if self.enums.contains(&candidate) {
-                return Kind::Varint;
+            full_name_into(&mut candidate, &self.package, &scope[..depth], written);
+            if let Some(kind) = self.kind_named(&candidate) {
+                return kind;
             }
         }
-        Kind::Opaque
+        self.kind_named(written).unwrap_or(Kind::Opaque)
+    }
+
+    /// What the message or enum `name` is, where the file defines one.
+    fn kind_named(&self, name: &str) -> Option<Kind> {
+        if self.messages.contains_key(name) {
+            return Some(Kind::Message(name.to_string()));
+        }
+        self.enums
+            .iter()
+            .any(|known| known == name)
+            .then_some(Kind::Varint)
     }
 }
 
@@ -140,53 +141,51 @@ fn scalar(name: &str) -> Option<Kind> {
     })
 }
 
-struct Parser {
-    tokens: Vec<String>,
+/// The parser over the file's tokens, each a view of its text.
+struct Parser<'a> {
+    tokens: Vec<&'a str>,
     at: usize,
     file: File,
     /// Fields whose type is a name: message, number, scope, type as written.
-    pending: Vec<(String, u32, Vec<String>, String)>,
+    pending: Vec<(String, u32, Vec<&'a str>, &'a str)>,
 }
 
-impl Parser {
+impl<'a> Parser<'a> {
     fn done(&self) -> bool {
         self.at >= self.tokens.len()
     }
 
-    fn peek(&self) -> &str {
-        self.tokens.get(self.at).map_or("", String::as_str)
+    fn peek(&self) -> &'a str {
+        self.tokens.get(self.at).copied().unwrap_or_default()
     }
 
-    fn take(&mut self) -> Result<String, String> {
+    fn take(&mut self) -> Result<&'a str, ContractError> {
         let token = self
             .tokens
             .get(self.at)
-            .cloned()
-            .ok_or_else(|| "the file ends inside a definition".to_string())?;
+            .copied()
+            .ok_or_else(|| ContractError::new("the file ends inside a definition"))?;
         self.at += 1;
         Ok(token)
     }
 
-    fn expect(&mut self, token: &str) -> Result<(), String> {
+    fn expect(&mut self, token: &str) -> Result<(), ContractError> {
         let found = self.take()?;
-        if found == token {
-            Ok(())
-        } else {
-            Err(format!("expected {token:?}, found {found:?}"))
-        }
+        (found == token)
+            .ok_or_else(|| ContractError::new(format!("expected {token:?}, found {found:?}")))
     }
 
     /// Everything up to and including the next `;`.
-    fn skip_statement(&mut self) -> Result<(), String> {
+    fn skip_statement(&mut self) -> Result<(), ContractError> {
         while self.take()? != ";" {}
         Ok(())
     }
 
-    fn statement(&mut self, scope: &[String]) -> Result<(), String> {
-        match self.take()?.as_str() {
+    fn statement(&mut self, scope: &[&'a str]) -> Result<(), ContractError> {
+        match self.take()? {
             "syntax" | "edition" | "option" | "reserved" | "extensions" => self.skip_statement(),
             "package" => {
-                self.file.package = self.take()?;
+                self.file.package = self.take()?.to_string();
                 self.expect(";")
             }
             "import" => {
@@ -202,11 +201,11 @@ impl Parser {
                 let name = self.take()?;
                 self.file
                     .enums
-                    .push(full_name(&self.file.package, scope, &name));
+                    .push(full_name(&self.file.package, scope, name));
                 self.expect("{")?;
                 let mut depth = 1;
                 while depth > 0 {
-                    match self.take()?.as_str() {
+                    match self.take()? {
                         "{" => depth += 1,
                         "}" => depth -= 1,
                         _ => {}
@@ -215,13 +214,15 @@ impl Parser {
                 Ok(())
             }
             ";" => Ok(()),
-            other => Err(format!("{other:?} does not begin a statement")),
+            other => Err(ContractError::new(format!(
+                "{other:?} does not begin a statement"
+            ))),
         }
     }
 
-    fn message(&mut self, scope: &[String]) -> Result<(), String> {
+    fn message(&mut self, scope: &[&'a str]) -> Result<(), ContractError> {
         let name = self.take()?;
-        let full = full_name(&self.file.package, scope, &name);
+        let full = full_name(&self.file.package, scope, name);
         self.file.messages.entry(full.clone()).or_default();
         let mut inner = scope.to_vec();
         inner.push(name);
@@ -248,17 +249,24 @@ impl Parser {
                     }
                     self.at += 1;
                 }
-                "" => return Err(format!("message {full} never closes")),
+                "" => {
+                    return Err(ContractError::new(format!("message {full} never closes")));
+                }
                 _ => self.field(&full, &inner, true)?,
             }
         }
     }
 
-    fn field(&mut self, message: &str, scope: &[String], labels: bool) -> Result<(), String> {
+    fn field(
+        &mut self,
+        message: &str,
+        scope: &[&'a str],
+        labels: bool,
+    ) -> Result<(), ContractError> {
         let mut repeated = false;
         let mut kind_token = self.take()?;
         if labels {
-            while matches!(kind_token.as_str(), "repeated" | "optional" | "required") {
+            while matches!(kind_token, "repeated" | "optional" | "required") {
                 repeated = kind_token == "repeated";
                 kind_token = self.take()?;
             }
@@ -269,12 +277,12 @@ impl Parser {
             self.expect(",")?;
             let value = self.take()?;
             self.expect(">")?;
-            let key = scalar(&key).unwrap_or(Kind::Varint);
+            let key = scalar(key).unwrap_or(Kind::Varint);
             (
                 Kind::Map(Box::new(key), Box::new(Kind::Opaque)),
                 Some(value),
             )
-        } else if let Some(scalar) = scalar(&kind_token) {
+        } else if let Some(scalar) = scalar(kind_token) {
             (scalar, None)
         } else {
             (Kind::Opaque, Some(kind_token))
@@ -284,7 +292,7 @@ impl Parser {
         let number: u32 = self
             .take()?
             .parse()
-            .map_err(|_| format!("field {name} of {message} has no number"))?;
+            .map_err(|_| ContractError::new(format!("field {name} of {message} has no number")))?;
         if self.peek() == "[" {
             while self.take()? != "]" {}
         }
@@ -301,7 +309,7 @@ impl Parser {
             .insert(
                 number,
                 Field {
-                    name,
+                    name: name.to_string(),
                     kind,
                     repeated,
                 },
@@ -310,19 +318,31 @@ impl Parser {
     }
 }
 
-fn full_name(package: &str, scope: &[String], name: &str) -> String {
-    let mut parts: Vec<&str> = Vec::new();
-    if !package.is_empty() {
-        parts.push(package);
-    }
-    parts.extend(scope.iter().map(String::as_str));
-    parts.push(name);
-    parts.join(".")
+/// `name` inside `scope` of `package`, dotted: `shop.v1.Order.Line`.
+fn full_name(package: &str, scope: &[&str], name: &str) -> String {
+    let mut full = String::new();
+    full_name_into(&mut full, package, scope, name);
+    full
 }
 
-/// Names, numbers, strings and the punctuation that matters, comments gone.
-/// Whitespace is any Unicode whitespace; a string keeps its quotes.
-fn tokenize(text: &str) -> Result<Vec<String>, String> {
+/// [`full_name`] written into `out`, what it held before cleared.
+fn full_name_into(out: &mut String, package: &str, scope: &[&str], name: &str) {
+    out.clear();
+    if !package.is_empty() {
+        out.push_str(package);
+        out.push('.');
+    }
+    for part in scope {
+        out.push_str(part);
+        out.push('.');
+    }
+    out.push_str(name);
+}
+
+/// Names, numbers, strings and the punctuation that matters, comments gone,
+/// each a view of `text`. Whitespace is any Unicode whitespace; a string
+/// keeps its quotes.
+fn tokenize(text: &str) -> Result<Vec<&str>, ContractError> {
     let mut reader = CharReader::new(text);
     let mut tokens = Vec::new();
     while let Some(c) = reader.peek() {
@@ -333,7 +353,7 @@ fn tokenize(text: &str) -> Result<Vec<String>, String> {
             reader.take_while(|c| c != '\n');
         } else if reader.eat_str("/*") {
             if !reader.skip_past("*/") {
-                return Err("a comment that never closes".to_string());
+                return Err(ContractError::new("a comment that never closes"));
             }
         } else if c == '"' || c == '\'' {
             let start = reader.offset();
@@ -345,17 +365,18 @@ fn tokenize(text: &str) -> Result<Vec<String>, String> {
                     }
                     Some(close) if close == c => break,
                     Some(_) => {}
-                    None => return Err("a string that never closes".to_string()),
+                    None => return Err(ContractError::new("a string that never closes")),
                 }
             }
-            tokens.push(reader.since(start).to_string());
+            tokens.push(reader.since(start));
         } else if c == '_' || c == '.' || c.is_alphanumeric() || c == '-' {
-            let word =
-                reader.take_while(|c| c == '_' || c == '.' || c == '-' || c.is_alphanumeric());
-            tokens.push(word.to_string());
+            tokens.push(
+                reader.take_while(|c| c == '_' || c == '.' || c == '-' || c.is_alphanumeric()),
+            );
         } else {
+            let start = reader.offset();
             reader.bump();
-            tokens.push(c.to_string());
+            tokens.push(reader.since(start));
         }
     }
     Ok(tokens)
@@ -394,10 +415,12 @@ pub(crate) mod tests {
 
     #[test]
     fn a_file_reads_into_its_messages_with_types_resolved() {
-        let file = File::parse(ORDER).expect("parse");
+        let file = File::parse(ORDER).expect("the order schema should parse");
         assert_eq!(file.package, "shop.v1");
         assert_eq!(file.imports, ["google/protobuf/timestamp.proto"]);
-        let order = file.message("shop.v1.Order").expect("Order");
+        let order = file
+            .message("shop.v1.Order")
+            .expect("the file should define Order");
         assert_eq!(order.fields.len(), 9);
         assert_eq!(order.fields[&1].kind, Kind::Varint);
         assert_eq!(order.fields[&2].kind, Kind::Text);
@@ -417,7 +440,9 @@ pub(crate) mod tests {
             order.fields[&9].kind,
             Kind::Message("shop.v1.Order.Line.Price".into())
         );
-        let line = file.message("Order.Line").expect("by short name");
+        let line = file
+            .message("Order.Line")
+            .expect("a message should be found by its name in the package");
         assert_eq!(
             line.fields[&3].kind,
             Kind::Message("shop.v1.Order.Line.Price".into())
@@ -435,7 +460,8 @@ pub(crate) mod tests {
         assert!(File::parse("banana A {}").is_err(), "statement");
         assert!(File::parse("/* open").is_err(), "comment");
         assert!(File::parse("option x = \"open;").is_err(), "string");
-        let empty = File::parse("syntax = \"proto3\";").expect("no messages is still a file");
+        let empty =
+            File::parse("syntax = \"proto3\";").expect("a file with no messages should parse");
         assert!(empty.messages.is_empty());
     }
 
@@ -443,9 +469,11 @@ pub(crate) mod tests {
     fn multibyte_whitespace_comments_and_strings_read_without_panic() {
         let text = "package\u{a0}shop;\u{3000}// é\nmessage\u{2003}Größe /* 名前 */ {\n\
                     string\u{a0}naïve = 1;\u{a0}}\noption x = \"Zoë\u{a0}\";";
-        let file = File::parse(text).expect("parse");
+        let file = File::parse(text).expect("text past ASCII should parse");
         assert_eq!(file.package, "shop");
-        let message = file.message("shop.Größe").expect("the message");
+        let message = file
+            .message("shop.Größe")
+            .expect("the file should define Größe");
         assert_eq!(message.fields[&1].name, "naïve");
         assert_eq!(message.fields[&1].kind, Kind::Text);
         assert!(File::parse("message A { string x = 1; } € ").is_err());
