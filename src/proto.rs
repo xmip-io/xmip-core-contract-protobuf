@@ -229,9 +229,17 @@ impl<'a> Parser<'a> {
     fn message(&mut self, scope: &[&'a str]) -> Result<(), ContractError> {
         let name = self.take()?;
         let full = full_name(&self.file.package, scope, name);
-        self.file.messages.entry(full.clone()).or_default();
+        if self
+            .file
+            .messages
+            .insert(full.clone(), Message::default())
+            .is_some()
+        {
+            return Err(ContractError::new(format!("duplicate message {full}")));
+        }
         let mut inner = scope.to_vec();
         inner.push(name);
+        let mut field_names = std::collections::HashSet::new();
         self.expect("{")?;
         loop {
             match self.peek() {
@@ -250,7 +258,7 @@ impl<'a> Parser<'a> {
                             self.skip(1);
                             self.skip_statement()?;
                         } else {
-                            self.field(&full, &inner, false)?;
+                            self.field(&full, &inner, &mut field_names, false)?;
                         }
                     }
                     self.skip(1);
@@ -258,7 +266,7 @@ impl<'a> Parser<'a> {
                 "" => {
                     return Err(ContractError::new(format!("message {full} never closes")));
                 }
-                _ => self.field(&full, &inner, true)?,
+                _ => self.field(&full, &inner, &mut field_names, true)?,
             }
         }
     }
@@ -267,6 +275,7 @@ impl<'a> Parser<'a> {
         &mut self,
         message: &str,
         scope: &[&'a str],
+        field_names: &mut std::collections::HashSet<&'a str>,
         labels: bool,
     ) -> Result<(), ContractError> {
         let mut repeated = false;
@@ -294,6 +303,11 @@ impl<'a> Parser<'a> {
             (Kind::Opaque, Some(kind_token))
         };
         let name = self.take()?;
+        if !field_names.insert(name) {
+            return Err(ContractError::new(format!(
+                "duplicate field name in {message}"
+            )));
+        }
         self.expect("=")?;
         #[expect(
             clippy::map_err_ignore,
@@ -311,19 +325,25 @@ impl<'a> Parser<'a> {
             self.pending
                 .push((message.to_string(), number, scope.to_vec(), written));
         }
-        self.file
+        let fields = &mut self
+            .file
             .messages
             .entry(message.to_string())
             .or_default()
-            .fields
-            .insert(
-                number,
-                Field {
-                    name: name.to_string(),
-                    kind,
-                    repeated,
-                },
-            );
+            .fields;
+        if fields.contains_key(&number) {
+            return Err(ContractError::new(format!(
+                "duplicate field number in {message}"
+            )));
+        }
+        fields.insert(
+            number,
+            Field {
+                name: name.to_string(),
+                kind,
+                repeated,
+            },
+        );
         Ok(())
     }
 }
@@ -462,6 +482,13 @@ pub(crate) mod tests {
 
     #[test]
     fn what_is_not_a_proto_file_is_refused() {
+        for duplicate in [
+            "message A { string a = 1; int32 b = 1; }",
+            "message A { string a = 1; int32 a = 2; }",
+            "message A {} message A {}",
+        ] {
+            assert!(File::parse(duplicate).is_err(), "{duplicate}");
+        }
         assert!(File::parse("message A { string x; }").is_err(), "no number");
         assert!(
             File::parse("message A { string x = 1;").is_err(),
