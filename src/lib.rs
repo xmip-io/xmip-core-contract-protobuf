@@ -112,7 +112,7 @@ fn descriptor(id: String) -> ContractDescriptor {
     ContractDescriptor {
         id: ContractId(id),
         version: "1".to_string(),
-        representation: "application/protobuf".to_string(),
+        representation: codec::mime::PROTOBUF.to_string(),
     }
 }
 
@@ -128,9 +128,9 @@ impl Contract for Protobuf {
             .media_type()
             .map(contract::media::essence)
             .is_some_and(|essence| {
-                essence.eq_ignore_ascii_case("application/protobuf")
-                    || essence.eq_ignore_ascii_case("application/x-protobuf")
-                    || essence.eq_ignore_ascii_case("application/vnd.google.protobuf")
+                essence.eq_ignore_ascii_case(codec::mime::PROTOBUF)
+                    || essence.eq_ignore_ascii_case(codec::mime::X_PROTOBUF)
+                    || essence.eq_ignore_ascii_case(codec::mime::GOOGLE_PROTOBUF)
             }))
     }
 
@@ -219,7 +219,7 @@ mod tests {
     }
 
     fn stream(bytes: Vec<u8>, media_type: Option<&str>) -> Stream {
-        Stream::new(StreamId::new(1), bytes, media_type.map(str::to_string))
+        Stream::new(StreamId::new(1), bytes, media_type.map(xcore::Word::given))
     }
 
     const SCHEMA: &str = "the order schema should parse";
@@ -229,7 +229,7 @@ mod tests {
     fn sound_wire_format_holds_bare_and_bound() {
         let bare = Protobuf::new();
         assert!(
-            bare.identify(&stream(vec![], Some("application/x-protobuf")))
+            bare.identify(&stream(vec![], Some(codec::mime::X_PROTOBUF)))
                 .expect("a typed Stream should be looked at")
         );
         assert!(
