@@ -47,7 +47,7 @@ use contract::{
 #[cfg(feature = "default")]
 pub use proto::File;
 #[cfg(feature = "default")]
-use stream::XmipStream;
+use stream::BaseStream;
 #[cfg(feature = "default")]
 use xcore::settings::Settings;
 
@@ -123,7 +123,7 @@ impl Contract for Protobuf {
     }
 
     /// Wire format has no magic; the media type is the only mark it carries.
-    fn identify(&self, stream: &XmipStream) -> Result<bool, ContractError> {
+    fn identify(&self, stream: &BaseStream) -> Result<bool, ContractError> {
         Ok(stream
             .media_type()
             .map(contract::media::essence)
@@ -134,7 +134,7 @@ impl Contract for Protobuf {
             }))
     }
 
-    fn validate(&self, stream: &XmipStream) -> Result<ValidationResult, ContractError> {
+    fn validate(&self, stream: &BaseStream) -> Result<ValidationResult, ContractError> {
         let outcome = match &self.bound {
             Some((file, name)) => match file.messages.get(name) {
                 Some(message) => {
@@ -205,6 +205,7 @@ mod tests {
     use crate::proto::tests::ORDER;
     use codec::varint;
     use message::protobuf::{WireType, encode_delimited, encode_tag};
+    use stream::XmipStream;
     use xcore::XmipStreamId;
 
     fn order() -> Vec<u8> {
