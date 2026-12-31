@@ -47,7 +47,7 @@ use contract::{
 #[cfg(feature = "default")]
 pub use proto::File;
 #[cfg(feature = "default")]
-use stream::Stream;
+use stream::XmipStream;
 #[cfg(feature = "default")]
 use xcore::settings::Settings;
 
@@ -123,7 +123,7 @@ impl Contract for Protobuf {
     }
 
     /// Wire format has no magic; the media type is the only mark it carries.
-    fn identify(&self, stream: &Stream) -> Result<bool, ContractError> {
+    fn identify(&self, stream: &XmipStream) -> Result<bool, ContractError> {
         Ok(stream
             .media_type()
             .map(contract::media::essence)
@@ -134,7 +134,7 @@ impl Contract for Protobuf {
             }))
     }
 
-    fn validate(&self, stream: &Stream) -> Result<ValidationResult, ContractError> {
+    fn validate(&self, stream: &XmipStream) -> Result<ValidationResult, ContractError> {
         let outcome = match &self.bound {
             Some((file, name)) => match file.messages.get(name) {
                 Some(message) => {
@@ -205,7 +205,7 @@ mod tests {
     use crate::proto::tests::ORDER;
     use codec::varint;
     use message::protobuf::{WireType, encode_delimited, encode_tag};
-    use xcore::StreamId;
+    use xcore::XmipStreamId;
 
     fn order() -> Vec<u8> {
         let mut out = encode_tag(1, WireType::Varint);
@@ -218,8 +218,12 @@ mod tests {
         out
     }
 
-    fn stream(bytes: Vec<u8>, media_type: Option<&str>) -> Stream {
-        Stream::new(StreamId::new(1), bytes, media_type.map(xcore::Word::given))
+    fn stream(bytes: Vec<u8>, media_type: Option<&str>) -> XmipStream {
+        XmipStream::new(
+            XmipStreamId::new(1),
+            bytes,
+            media_type.map(xcore::Word::given),
+        )
     }
 
     const SCHEMA: &str = "the order schema should parse";
